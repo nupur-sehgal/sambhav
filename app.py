@@ -18,7 +18,7 @@ st.caption("Ask questions about your MongoDB data in plain English")
 # Importing these reads .env and builds the graph. A setup mistake (for example
 # a missing MONGODB_URI) is shown on the page instead of as a raw traceback.
 try:
-    from db import collection, get_collection_names, ping
+    from db import list_targets, ping
     from graph import ask
 except Exception as exc:
     st.error(f"Setup problem: {exc}")
@@ -28,9 +28,9 @@ except Exception as exc:
 SHOW_DEBUG = os.getenv("SHOW_DEBUG", "false").strip().lower() == "true"
 
 EXAMPLE_QUESTIONS = [
-    "What is a DBMS?",
-    "Explain primary keys.",
-    "How many documents are in this collection?",
+    "How many candidates have kyc_pending status?",
+    "List candidates whose preferred language is Hindi.",
+    "How many saved jobs are there?",
 ]
 
 HISTORY_MESSAGES = 6  # earlier messages sent to the graph for follow-up questions
@@ -42,15 +42,13 @@ HISTORY_MESSAGES = 6  # earlier messages sent to the graph for follow-up questio
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_db_status() -> dict:
-    """Database status, cached for 60 seconds so reruns stay fast."""
     try:
         ping()
+        targets = list_targets()
         return {
             "ok": True,
-            "database": collection.database.name,
-            "collection": collection.name,
-            "collections": get_collection_names(),
-            "documents": collection.estimated_document_count(),
+            "databases": len({d for d, _ in targets}),
+            "collections": len(targets),
         }
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -64,42 +62,9 @@ def build_history(messages: list[dict]) -> list[dict]:
     ]
 
 
-def render_sources(sources):
-    """Show retrieved documents (RAG route)."""
-    if not isinstance(sources, list) or not sources:
-        return
-
-    with st.expander(f"📚 Retrieved sources ({len(sources)})"):
-        for index, source in enumerate(sources, start=1):
-            if not isinstance(source, dict):
-                st.write(f"[{index}] {source}")
-                continue
-
-            title = source.get("title") or source.get("name") or f"Source {index}"
-            st.markdown(f"**[{index}] {title}**")
-
-            body = source.get("content") or source.get("text")
-            if body:
-                st.write(body)
-            else:
-                st.json({
-                    key: value
-                    for key, value in source.items()
-                    if key not in {"_id", "vector_score"}
-                })
-
-            score = source.get("vector_score")
-            if isinstance(score, (int, float)):
-                st.caption(f"Relevance score: {score:.3f}")
-
-            if index < len(sources):
-                st.divider()
-
-
 def render_query_details(message: dict):
-    """Show the pipeline and result table (database route only)."""
-    if message.get("route") != "database":
-        return
+    if message.get("db") and message.get("collection"):
+        st.caption(f"Queried: `{message['db']}.{message['collection']}`")
 
     pipeline = message.get("pipeline")
     if pipeline:
@@ -117,15 +82,7 @@ def render_query_details(message: dict):
 
 def render_assistant_message(message: dict):
     st.markdown(message.get("content") or "No answer returned.")
-
-    route = message.get("route")
-    if route:
-        st.caption(f"Route: `{route}`")
-
     render_query_details(message)
-
-    if route == "rag":
-        render_sources(message.get("sources"))
 
     if SHOW_DEBUG and message.get("debug_error"):
         with st.expander("Developer error details"):
@@ -143,19 +100,11 @@ with st.sidebar:
 
     if status["ok"]:
         st.success("MongoDB connected")
-        st.write("Database:", status["database"])
-        st.write("Collection:", status["collection"])
-        st.write(
-            "Collections:",
-            ", ".join(status["collections"]) if status["collections"] else "None found",
-        )
-        st.metric("Documents in collection", status["documents"])
+        st.metric("Databases", status["databases"])
+        st.metric("Collections", status["collections"])
     else:
         st.error("Could not connect to MongoDB.")
-        st.caption(
-            "Check your .env settings, your internet connection, and that your "
-            "IP address is allowed in Atlas (Network Access)."
-        )
+        st.caption("Check that MongoDB is running on localhost:27017.")
         if SHOW_DEBUG:
             st.code(status["error"])
 
@@ -216,10 +165,10 @@ if question:
         assistant_message = {
             "role": "assistant",
             "content": str(result.get("answer") or "No answer returned."),
-            "route": result.get("route"),
+            "db": result.get("db"),
+            "collection": result.get("collection"),
             "pipeline": result.get("pipeline"),
             "results": result.get("results"),
-            "sources": result.get("sources"),
             "debug_error": result.get("error"),
         }
 

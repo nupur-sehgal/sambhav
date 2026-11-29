@@ -7,11 +7,12 @@ from pymongo.errors import OperationFailure
 
 from db import (
     EXCLUDED_FIELDS,
-    collection,
+    get_collection,
     get_collection_schema,
     get_collection_schema_dict,
 )
 from llm import get_llm, response_text
+from schema_retriever import retrieve_targets
 
 
 # ==================================================
@@ -61,16 +62,23 @@ MAX_ATTEMPTS = 3
 
 SYSTEM_PROMPT = """You convert user questions into MongoDB aggregation pipelines.
 
-Reply with ONLY a JSON object of the form {"pipeline": [ ...stages... ]}.
+Reply with ONLY a JSON object of the form
+{"db": "<database>", "collection": "<collection>", "pipeline": [ ...stages... ]}
 No markdown, no explanation.
 
-COLLECTION SCHEMA (field: types and example values):
+You may choose ONLY one of the collections listed below.
+
+AVAILABLE COLLECTIONS (field: types and example values):
 __SCHEMA__
 
 ALLOWED STAGES: __STAGES__
 
 RULES:
-- Use only fields from the schema. Never invent fields.
+- Pick the single collection that best answers the question.
+- Use only fields from that collection's schema. Never invent fields.
+- If the collection has the fields is_latest and is_active, include
+  {"is_latest": true, "is_active": true} in the first $match, unless the
+  question asks about history or inactive records.
 - Do not filter unless the question asks for it.
 - Match text values case-insensitively: {"field": {"$regex": "^value$", "$options": "i"}}
 - Use value formats as shown in the schema examples (numbers as numbers, text as text).
@@ -80,15 +88,15 @@ RULES:
 - For "top N" or "highest/lowest N", use $sort then $limit.
 - Never use a stage outside the allowed list.
 
-EXAMPLES (field names are made up; use the schema above for real ones):
+EXAMPLES (names are made up; use the schemas above for real ones):
 Q: How many records are there?
-{"pipeline": [{"$count": "total"}]}
+{"db": "shop", "collection": "orders", "pipeline": [{"$count": "total"}]}
 Q: List the names of active users alphabetically.
-{"pipeline": [{"$match": {"status": "active"}}, {"$sort": {"name": 1}}, {"$project": {"name": 1, "_id": 0}}]}
+{"db": "shop", "collection": "users", "pipeline": [{"$match": {"status": "active"}}, {"$sort": {"name": 1}}, {"$project": {"name": 1, "_id": 0}}]}
 Q: Average score per department.
-{"pipeline": [{"$group": {"_id": "$department", "avg_score": {"$avg": "$score"}}}, {"$sort": {"avg_score": -1}}]}
+{"db": "school", "collection": "students", "pipeline": [{"$group": {"_id": "$department", "avg_score": {"$avg": "$score"}}}, {"$sort": {"avg_score": -1}}]}
 Q: Top 3 products by price.
-{"pipeline": [{"$sort": {"price": -1}}, {"$limit": 3}, {"$project": {"name": 1, "price": 1, "_id": 0}}]}
+{"db": "shop", "collection": "products", "pipeline": [{"$sort": {"price": -1}}, {"$limit": 3}, {"$project": {"name": 1, "price": 1, "_id": 0}}]}
 """
 
 
@@ -96,15 +104,16 @@ Q: Top 3 products by price.
 # 3. Schema fields
 # ==================================================
 
-def get_schema_fields() -> set[str]:
-    """Field paths in the collection (dotted for nested fields)."""
-    fields = {field for field in get_collection_schema_dict() if field != "_id"}
+def get_schema_fields(db_name: str, coll_name: str) -> set[str]:
+    """Field paths in one collection (dotted for nested fields)."""
+    fields = {
+        field
+        for field in get_collection_schema_dict(db_name, coll_name)
+        if field != "_id"
+    }
 
     if not fields:
-        raise ValueError(
-            "No document fields were found. "
-            "Check that the collection contains documents."
-        )
+        raise ValueError(f"No document fields were found in {db_name}.{coll_name}.")
 
     return fields
 
@@ -266,12 +275,11 @@ def validate_fields(pipeline: list[dict], schema_fields: set[str]) -> None:
 # 5. Parse the model's response
 # ==================================================
 
-def parse_model_response(text: Any) -> list[dict]:
+def parse_model_response(text: Any) -> dict:
     """
-    Accept common JSON response shapes:
-      {"pipeline": [...]}
-      [...]
-    and recover the JSON if the model wrapped it in markdown or extra text.
+    Parse the model's reply into {"db": ..., "collection": ..., "pipeline": [...]}.
+
+    Recovers the JSON if the model wrapped it in markdown or extra text.
     """
     if not isinstance(text, str):
         raise ValueError("The model returned a response that was not text.")
@@ -303,21 +311,16 @@ def parse_model_response(text: Any) -> list[dict]:
                 f"The model did not return valid JSON. Raw response: {text[:500]}"
             )
 
-    if isinstance(data, list):
-        return data
-
     if not isinstance(data, dict):
-        raise ValueError("The model must return a JSON object or a pipeline array.")
-
-    for key in ("pipeline", "aggregation_pipeline"):
-        if key in data:
-            pipeline = data[key]
-            break
-    else:
         raise ValueError(
-            "The model returned JSON, but no pipeline was found. "
-            f"Returned keys: {list(data.keys())}."
+            'Return a JSON object like {"db": ..., "collection": ..., "pipeline": [...]}.'
         )
+
+    for key in ("db", "collection"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise ValueError(f'The response is missing a valid "{key}".')
+
+    pipeline = data.get("pipeline", data.get("aggregation_pipeline"))
 
     if isinstance(pipeline, dict):  # a single stage given without a list
         pipeline = [pipeline]
@@ -325,30 +328,43 @@ def parse_model_response(text: Any) -> list[dict]:
     if not isinstance(pipeline, list):
         raise ValueError("The generated pipeline must be a JSON array.")
 
-    return pipeline
+    return {
+        "db": data["db"],
+        "collection": data["collection"],
+        "pipeline": pipeline,
+    }
 
 
 # ==================================================
-# 6. Generate a pipeline from natural language
+# 6. Generate a query from natural language
 # ==================================================
 
-def generate_mongodb_pipeline(
+def generate_mongodb_query(
     question: str,
+    candidates: list[tuple[str, str]],
     previous_error: str | None = None,
-) -> list[dict]:
+) -> dict:
     """
-    Ask Gemini for a pipeline, then parse and validate it.
+    Ask Gemini to pick a collection (from the retrieved candidates) and write
+    a pipeline for it, then parse and validate the result.
 
-    If a previous attempt failed, pass its error message so the model can fix it.
+    Returns {"db": ..., "collection": ..., "pipeline": [...]}.
+    If a previous attempt failed, pass its error so the model can fix it.
     """
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Please enter a question.")
 
-    schema_fields = get_schema_fields()
+    if not candidates:
+        raise ValueError("No collections were found to query.")
+
+    schema_text = "\n\n".join(
+        f"### {db_name}.{coll_name}\n{get_collection_schema(db_name, coll_name)}"
+        for db_name, coll_name in candidates
+    )
 
     system_prompt = (
         SYSTEM_PROMPT
-        .replace("__SCHEMA__", get_collection_schema())
+        .replace("__SCHEMA__", schema_text)
         .replace("__STAGES__", ", ".join(sorted(ALLOWED_STAGES)))
     )
 
@@ -356,7 +372,7 @@ def generate_mongodb_pipeline(
     if previous_error:
         human_text += (
             f"\n\nYour previous attempt failed: {previous_error}\n"
-            "Return a corrected pipeline."
+            "Return a corrected JSON object."
         )
 
     response = get_llm().invoke([
@@ -364,16 +380,25 @@ def generate_mongodb_pipeline(
         HumanMessage(content=human_text),
     ])
 
-    pipeline = validate_pipeline(parse_model_response(response_text(response)))
-    validate_fields(pipeline, schema_fields)
-    return pipeline
+    parsed = parse_model_response(response_text(response))
+    target = (parsed["db"], parsed["collection"])
+
+    # The model may only use collections that retrieval offered it.
+    if target not in candidates:
+        options = [f"{d}.{c}" for d, c in candidates]
+        raise ValueError(f"Choose one of these collections only: {options}")
+
+    pipeline = validate_pipeline(parsed["pipeline"])
+    validate_fields(pipeline, get_schema_fields(*target))
+
+    return {"db": target[0], "collection": target[1], "pipeline": pipeline}
 
 
 # ==================================================
 # 7. Execute the read-only query
 # ==================================================
 
-def execute_pipeline(pipeline: list[dict]) -> list[dict]:
+def execute_pipeline(db_name: str, coll_name: str, pipeline: list[dict]) -> list[dict]:
     """Run a validated pipeline and return JSON-safe results."""
     # validate_pipeline guarantees the last stage is $limit. Remove vectors
     # just before it so full documents never carry them back.
@@ -382,8 +407,10 @@ def execute_pipeline(pipeline: list[dict]) -> list[dict]:
         pipeline[-1],
     ]
 
+    coll = get_collection(db_name, coll_name)  # raises if it does not exist
+
     results = list(
-        collection.aggregate(safe_pipeline, maxTimeMS=5000, allowDiskUse=False)
+        coll.aggregate(safe_pipeline, maxTimeMS=5000, allowDiskUse=False)
     )
 
     return json.loads(json.dumps(results, default=str))
@@ -391,24 +418,32 @@ def execute_pipeline(pipeline: list[dict]) -> list[dict]:
 
 def run_readonly_query(question: str, max_attempts: int = MAX_ATTEMPTS) -> dict:
     """
-    Generate, validate and execute a pipeline, retrying with the error message
-    when the model's pipeline is rejected or MongoDB cannot run it.
+    Retrieve candidate collections, generate, validate and execute a pipeline,
+    retrying with the error message when a pipeline is rejected or fails.
+
+    (graph.py runs these steps as separate nodes; this function is handy for
+    testing the whole flow from a Python shell.)
     """
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Please enter a question.")
 
+    candidates = retrieve_targets(question, k=3)  # once; retries reuse it
     error: str | None = None
 
     for attempt in range(1, max_attempts + 1):
         try:
-            pipeline = generate_mongodb_pipeline(question, previous_error=error)
-            results = execute_pipeline(pipeline)
+            query = generate_mongodb_query(question, candidates, previous_error=error)
+            results = execute_pipeline(
+                query["db"], query["collection"], query["pipeline"]
+            )
         except (ValueError, OperationFailure) as exc:
             error = str(exc)
             continue
 
         return {
-            "pipeline": pipeline,
+            "db": query["db"],
+            "collection": query["collection"],
+            "pipeline": query["pipeline"],
             "results": results,
             "message": f"Query returned {len(results)} result(s).",
             "attempts": attempt,
